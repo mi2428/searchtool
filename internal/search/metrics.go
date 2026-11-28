@@ -91,7 +91,7 @@ func (router *Router) metricsText() string {
 	}
 	appendMetricHeader(&output, "searchtool_in_flight_requests", "Search requests currently holding a concurrency permit.", "gauge")
 	_, _ = fmt.Fprintf(&output, "searchtool_in_flight_requests %d\n", len(router.permits))
-	appendMetricHeader(&output, "searchtool_provider_cooldown_seconds", "Remaining rate-limit cooldown in seconds for each configured provider.", "gauge")
+	appendMetricHeader(&output, "searchtool_provider_cooldown_seconds", "Remaining cooldown in seconds for each configured provider.", "gauge")
 	now := time.Now()
 	for _, provider := range router.providers {
 		_, _ = fmt.Fprintf(&output, "searchtool_provider_cooldown_seconds{provider=%q} %g\n", provider.name, max(0, router.blockedUntil[provider.name].Sub(now).Seconds()))
