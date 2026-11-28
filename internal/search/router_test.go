@@ -533,6 +533,73 @@ func TestZeroWeightProviderIsSkipped(t *testing.T) {
 	}
 }
 
+func TestSearchFailsOverOnCreditExhaustion(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		provider string
+		status   int
+		keys     map[string]string
+	}{
+		{
+			name:     "payment required",
+			provider: "brave",
+			status:   http.StatusPaymentRequired,
+			keys:     map[string]string{EnvBraveAPIKey: testKey("brave"), EnvTavilyAPIKey: testKey("tavily")},
+		},
+		{
+			name:     "tavily plan limit",
+			provider: "tavily",
+			status:   tavilyPlanLimitStatus,
+			keys:     map[string]string{EnvTavilyAPIKey: testKey("tavily"), EnvExaAPIKey: testKey("exa")},
+		},
+		{
+			name:     "tavily paygo limit",
+			provider: "tavily",
+			status:   tavilyPaygoLimitStatus,
+			keys:     map[string]string{EnvTavilyAPIKey: testKey("tavily"), EnvExaAPIKey: testKey("exa")},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var failedCalls atomic.Int32
+			var fallbackCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				switch request.URL.Path {
+				case "/failed":
+					failedCalls.Add(1)
+					writer.WriteHeader(test.status)
+				case "/fallback":
+					fallbackCalls.Add(1)
+					_, _ = writer.Write([]byte(`{"results":[{"title":"OK","url":"https://example.com","content":"found","highlights":["found"]}]}`))
+				default:
+					t.Errorf("unexpected provider path: %s", request.URL.Path)
+					writer.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			router, err := New(test.keys, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			router.providers[0].endpoint = server.URL + "/failed"
+			router.providers[1].endpoint = server.URL + "/fallback"
+			preferProvider(router, test.provider)
+			results, err := router.search(context.Background(), "query", 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(results) != 1 || results[0].Snippet != "found" {
+				t.Fatalf("results = %#v", results)
+			}
+			if _, err := router.search(context.Background(), "query", 5); err != nil {
+				t.Fatal(err)
+			}
+			if failedCalls.Load() != 1 || fallbackCalls.Load() != 2 {
+				t.Fatalf("calls = (failed %d, fallback %d), want (1, 2)", failedCalls.Load(), fallbackCalls.Load())
+			}
+		})
+	}
+}
+
 func jsonDecode(request *http.Request, target any) error {
 	defer func() { _ = request.Body.Close() }()
 	return json.NewDecoder(request.Body).Decode(target)

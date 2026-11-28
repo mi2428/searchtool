@@ -51,6 +51,9 @@ const (
 	maximumSnippetBytes        = 4096
 	defaultCooldown            = time.Minute
 	maximumCooldown            = time.Hour
+	exhaustedCooldown          = time.Hour
+	tavilyPlanLimitStatus      = 432
+	tavilyPaygoLimitStatus     = 433
 )
 
 type providerSpec struct {
@@ -107,10 +110,10 @@ type searchError struct {
 }
 
 type providerFailure struct {
-	retry      bool
-	status     int
-	retryAfter string
-	reason     string
+	retry    bool
+	status   int
+	cooldown time.Duration
+	reason   string
 }
 
 func (failure *searchError) Error() string {
@@ -295,8 +298,8 @@ func (router *Router) search(ctx context.Context, query string, count int) ([]Re
 			"reason", failure.reason,
 			"query_len", len(query),
 		)
-		if failure.status == http.StatusTooManyRequests {
-			router.cooldown(provider.name, retryDelay(failure.retryAfter, time.Now()))
+		if failure.cooldown > 0 {
+			router.cooldown(provider.name, failure.cooldown)
 		}
 		if !failure.retry {
 			return nil, &searchError{status: http.StatusBadGateway, code: "upstream_error", message: "search provider failed"}
@@ -448,7 +451,21 @@ func (router *Router) searchProvider(ctx context.Context, provider provider, que
 	statusCode = response.StatusCode
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusTooManyRequests {
-		return nil, &providerFailure{retry: true, status: response.StatusCode, retryAfter: response.Header.Get("Retry-After"), reason: "rate_limited"}
+		return nil, &providerFailure{
+			retry:    true,
+			status:   response.StatusCode,
+			cooldown: retryDelay(response.Header.Get("Retry-After"), time.Now()),
+			reason:   "rate_limited",
+		}
+	}
+	if response.StatusCode == http.StatusPaymentRequired ||
+		provider.name == "tavily" && (response.StatusCode == tavilyPlanLimitStatus || response.StatusCode == tavilyPaygoLimitStatus) {
+		return nil, &providerFailure{
+			retry:    true,
+			status:   response.StatusCode,
+			cooldown: exhaustedCooldown,
+			reason:   "credits_exhausted",
+		}
 	}
 	if response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= http.StatusInternalServerError {
 		return nil, &providerFailure{retry: true, status: response.StatusCode, reason: "http_error"}

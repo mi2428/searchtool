@@ -13,8 +13,8 @@ A web search API for Brave, Tavily, Exa, Firecrawl, and Parallel, with weighted 
 Queries are limited to 2048 bytes; count defaults to 5 and is limited to 20.
 Invalid paths return `404`; unsupported methods return `405`.
 
-Requests fail over on timeouts, HTTP 408, HTTP 429, or HTTP 5xx; other provider errors fail closed.
-HTTP 429 applies a `Retry-After` cooldown (60 seconds by default, capped at one hour). Queries over 500 characters skip Firecrawl.
+Requests fail over on timeouts, HTTP 408, HTTP 429, HTTP 5xx, and credit exhaustion (HTTP 402; Tavily 432/433); other provider errors fail closed.
+HTTP 429 applies a `Retry-After` cooldown (60 seconds by default, capped at one hour); an exhausted provider is skipped for one hour. Queries over 500 characters skip Firecrawl.
 
 ### Kubernetes (recommended)
 
@@ -67,7 +67,7 @@ Search queries, URLs, and credentials are never included in labels. Health check
 | `searchtool_provider_attempts_total` | `provider`, `status_code` | Provider attempts including failover; status `0` means no HTTP response |
 | `searchtool_provider_duration_seconds` | `provider` | Attempt duration histogram, including body reads and decoding |
 | `searchtool_in_flight_requests` | — | Searches holding a concurrency permit; `/metrics` bypasses this limit |
-| `searchtool_provider_cooldown_seconds` | `provider` | Remaining rate-limit cooldown |
+| `searchtool_provider_cooldown_seconds` | `provider` | Remaining provider cooldown for rate limits and credit exhaustion |
 
 ## License
 
