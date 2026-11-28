@@ -61,7 +61,7 @@ func TestMetricsTrackSearchOutcomesAndKeepContentsPrivate(t *testing.T) {
 			if test.upstream == 0 {
 				server.Close()
 			}
-			router, err := New(map[string]string{EnvTavilyAPIKey: "private-provider-key"}, nil)
+			router, err := New(map[string]string{EnvTavilyAPIKey: "private-provider-key"}, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -106,7 +106,7 @@ func TestMetricsTrackFailoverAndCooldown(t *testing.T) {
 		_, _ = io.WriteString(writer, `{"results":[]}`)
 	}))
 	defer server.Close()
-	router, err := New(map[string]string{EnvBraveAPIKey: "test", EnvTavilyAPIKey: "test"}, nil)
+	router, err := New(map[string]string{EnvBraveAPIKey: "test", EnvTavilyAPIKey: "test"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestMetricsConcurrentSearchAndScrapes(t *testing.T) {
 	defer server.Close()
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
-	router, err := New(map[string]string{EnvTavilyAPIKey: "test"}, nil)
+	router, err := New(map[string]string{EnvTavilyAPIKey: "test"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

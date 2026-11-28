@@ -30,7 +30,7 @@ func TestDelayedFallbackRechecksProviderCooldown(t *testing.T) {
 	}))
 	defer server.Close()
 	defer release()
-	router, err := New(map[string]string{EnvBraveAPIKey: "test", EnvTavilyAPIKey: "test", EnvExaAPIKey: "test"}, nil)
+	router, err := New(map[string]string{EnvBraveAPIKey: "test", EnvTavilyAPIKey: "test", EnvExaAPIKey: "test"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

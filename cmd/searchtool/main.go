@@ -45,7 +45,12 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		}
 	}
 	providerCount := len(keys)
-	router, err := search.New(keys, logger)
+	weights, err := search.ParseProviderWeights(os.Getenv(search.EnvProviderWeights))
+	if err != nil {
+		clear(keys)
+		return err
+	}
+	router, err := search.New(keys, weights, logger)
 	clear(keys)
 	if err != nil {
 		return err
