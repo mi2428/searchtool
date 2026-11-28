@@ -11,17 +11,32 @@ import (
 	"time"
 )
 
+func testKey(provider string) string {
+	return "test-" + provider + "-key"
+}
+
 func newTestRouter(t *testing.T) *Router {
 	t.Helper()
 	keys := make(map[string]string, len(providerSpecs))
 	for _, spec := range providerSpecs {
-		keys[spec.keyName] = "test-" + spec.name + "-key"
+		keys[spec.keyName] = testKey(spec.name)
 	}
-	router, err := New(keys, nil)
+	router, err := New(keys, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return router
+}
+
+// preferProvider biases the next weighted pick toward name so tests can pin
+// the first attempt without disabling failover candidates.
+func preferProvider(router *Router, name string) {
+	clear(router.current)
+	for _, provider := range router.providers {
+		if provider.name != name {
+			router.current[provider.name] = -1
+		}
+	}
 }
 
 func TestNewRequiresAtLeastOneValidProvider(t *testing.T) {
@@ -31,7 +46,7 @@ func TestNewRequiresAtLeastOneValidProvider(t *testing.T) {
 		{EnvBraveAPIKey: "  "},
 		{EnvBraveAPIKey: "valid", EnvExaAPIKey: "invalid key"},
 	} {
-		if _, err := New(keys, nil); err == nil {
+		if _, err := New(keys, nil, nil); err == nil {
 			t.Fatal("New() accepted invalid provider keys")
 		}
 	}
@@ -39,7 +54,7 @@ func TestNewRequiresAtLeastOneValidProvider(t *testing.T) {
 
 func TestConfiguredProvidersRotate(t *testing.T) {
 	keys := map[string]string{EnvBraveAPIKey: "brave-key", EnvTavilyAPIKey: "", EnvExaAPIKey: "exa-key"}
-	router, err := New(keys, nil)
+	router, err := New(keys, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +67,7 @@ func TestConfiguredProvidersRotate(t *testing.T) {
 			t.Fatalf("first provider = %s, want %s", providers[0].name, want)
 		}
 	}
-	single, err := New(map[string]string{EnvParallelAPIKey: "parallel-key"}, nil)
+	single, err := New(map[string]string{EnvParallelAPIKey: "parallel-key"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +152,7 @@ func TestProviderResponsesNormalize(t *testing.T) {
 			defer server.Close()
 			router := newTestRouter(t)
 			router.providers[index].endpoint = server.URL
-			router.next = index
+			preferProvider(router, router.providers[index].name)
 			results, err := router.search(context.Background(), "query", 5)
 			if err != nil {
 				t.Fatal(err)
@@ -165,7 +180,7 @@ func TestExaSearchRequestsHighlights(t *testing.T) {
 	defer server.Close()
 	router := newTestRouter(t)
 	router.providers[2].endpoint = server.URL
-	router.next = 2
+	preferProvider(router, "exa")
 	results, err := router.search(context.Background(), "test query", 3)
 	if err != nil {
 		t.Fatal(err)
@@ -256,7 +271,7 @@ func TestRoundRobinAndRateLimitFallback(t *testing.T) {
 	if len(results) != 1 || results[0].Title != "Tavily" || braveCalls.Load() != 1 || tavilyCalls.Load() != 1 {
 		t.Fatalf("results = %#v, Brave calls = %d, Tavily calls = %d", results, braveCalls.Load(), tavilyCalls.Load())
 	}
-	router.next = 0
+	preferProvider(router, "brave")
 	if _, err := router.search(context.Background(), "test query", 3); err != nil {
 		t.Fatal(err)
 	}
@@ -371,10 +386,13 @@ func TestLongQueriesSkipFirecrawl(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			router := newTestRouter(t)
-			router.providers[3].endpoint = server.URL + "/firecrawl"
-			router.providers[4].endpoint = server.URL + "/parallel"
-			router.next = 3
+			router, err := New(map[string]string{EnvFirecrawlAPIKey: "test", EnvParallelAPIKey: "test"}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			router.providers[0].endpoint = server.URL + "/firecrawl"
+			router.providers[1].endpoint = server.URL + "/parallel"
+			preferProvider(router, "firecrawl")
 			results, err := router.search(context.Background(), test.query, 5)
 			if err != nil {
 				t.Fatal(err)
@@ -415,7 +433,7 @@ func TestServeHTTPSearchWithoutClientAuthentication(t *testing.T) {
 		_, _ = writer.Write([]byte(`{"results":[{"title":"Tavily","url":"https://example.com","content":"found"}]}`))
 	}))
 	defer server.Close()
-	router, err := New(map[string]string{EnvTavilyAPIKey: "provider-key"}, nil)
+	router, err := New(map[string]string{EnvTavilyAPIKey: "provider-key"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,6 +460,76 @@ func TestServeHTTPSearchWithoutClientAuthentication(t *testing.T) {
 				t.Errorf("unexpected authentication challenge: %q", got)
 			}
 		})
+	}
+}
+
+func TestParseProviderWeights(t *testing.T) {
+	weights, err := ParseProviderWeights(" brave=2, exa=5 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(weights) != 2 || weights["brave"] != 2 || weights["exa"] != 5 {
+		t.Fatalf("weights = %#v", weights)
+	}
+	if weights, err := ParseProviderWeights(""); err != nil || weights != nil {
+		t.Fatalf("empty weights = %#v, err = %v", weights, err)
+	}
+	for _, value := range []string{
+		"brave",
+		"brave=x",
+		"brave=-1",
+		"brave=1.5",
+		"unknown=1",
+		"brave=1,brave=2",
+		"brave=0",
+		"brave=0,tavily=0",
+		"brave=1,,exa=2",
+	} {
+		if _, err := ParseProviderWeights(value); err == nil {
+			t.Fatalf("ParseProviderWeights(%q) accepted invalid weights", value)
+		}
+	}
+}
+
+func TestWeightedProviderSelection(t *testing.T) {
+	router, err := New(
+		map[string]string{EnvBraveAPIKey: "brave-key", EnvExaAPIKey: "exa-key"},
+		map[string]int{"brave": 3, "exa": 1},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for range 8 {
+		providers := router.availableProviders()
+		if len(providers) != 2 {
+			t.Fatalf("provider count = %d, want 2", len(providers))
+		}
+		counts[providers[0].name]++
+	}
+	if counts["brave"] != 6 || counts["exa"] != 2 {
+		t.Fatalf("weighted picks = %#v, want brave=6 exa=2", counts)
+	}
+}
+
+func TestZeroWeightProviderIsSkipped(t *testing.T) {
+	router, err := New(
+		map[string]string{EnvBraveAPIKey: "brave-key", EnvExaAPIKey: "exa-key"},
+		map[string]int{"brave": 0, "exa": 1},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		providers := router.availableProviders()
+		if len(providers) != 1 || providers[0].name != "exa" {
+			t.Fatalf("providers = %#v, want only exa", providers)
+		}
+	}
+	if _, err := New(map[string]string{EnvBraveAPIKey: "brave-key"}, map[string]int{"brave": 0}, nil); err == nil {
+		t.Fatal("New() accepted a zero total weight")
 	}
 }
 

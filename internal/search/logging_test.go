@@ -35,7 +35,7 @@ func TestProviderFailureLogsDoNotExposeContents(t *testing.T) {
 			}))
 			defer server.Close()
 			var logs bytes.Buffer
-			router, err := New(map[string]string{EnvBraveAPIKey: "test"}, slog.New(slog.NewJSONHandler(&logs, nil)))
+			router, err := New(map[string]string{EnvBraveAPIKey: "test"}, nil, slog.New(slog.NewJSONHandler(&logs, nil)))
 			if err != nil {
 				t.Fatal(err)
 			}

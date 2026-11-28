@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,9 @@ const EnvFirecrawlAPIKey = "SEARCHTOOL_FIRECRAWL_API_KEY" // #nosec G101 -- envi
 
 // EnvParallelAPIKey is the Parallel API key environment variable.
 const EnvParallelAPIKey = "SEARCHTOOL_PARALLEL_API_KEY" // #nosec G101 -- environment variable name, not a key value.
+
+// EnvProviderWeights is the optional provider weight environment variable.
+const EnvProviderWeights = "SEARCHTOOL_PROVIDER_WEIGHTS"
 
 const (
 	maximumQueryBytes          = 2048
@@ -67,6 +71,7 @@ type provider struct {
 	name     string
 	key      string
 	endpoint string
+	weight   int
 }
 
 // Router handles searches and keeps provider cooldowns in memory.
@@ -76,7 +81,7 @@ type Router struct {
 	providers    []provider
 	permits      chan struct{}
 	mu           sync.Mutex
-	next         int
+	current      map[string]int
 	blockedUntil map[string]time.Time
 	logger       *slog.Logger
 	metrics      searchMetrics
@@ -112,8 +117,8 @@ func (failure *searchError) Error() string {
 	return failure.message
 }
 
-// New validates and builds a router from configured providers.
-func New(keys map[string]string, logger *slog.Logger) (*Router, error) {
+// New validates and builds a router from configured providers and weights.
+func New(keys map[string]string, weights map[string]int, logger *slog.Logger) (*Router, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
@@ -126,19 +131,75 @@ func New(keys map[string]string, logger *slog.Logger) (*Router, error) {
 		if strings.TrimSpace(key) != key || strings.ContainsAny(key, "\r\n	 ") {
 			return nil, errors.New(spec.keyName + " must not contain whitespace")
 		}
-		providers = append(providers, provider{name: spec.name, key: key, endpoint: spec.endpoint})
+		weight := 1
+		if configured, ok := weights[spec.name]; ok {
+			if configured < 0 {
+				return nil, errors.New(spec.name + " weight must not be negative")
+			}
+			weight = configured
+		}
+		providers = append(providers, provider{name: spec.name, key: key, endpoint: spec.endpoint, weight: weight})
 	}
 	if len(providers) == 0 {
 		return nil, errors.New("at least one search provider API key must be set")
+	}
+	totalWeight := 0
+	for _, provider := range providers {
+		totalWeight += provider.weight
+	}
+	if totalWeight == 0 {
+		return nil, errors.New("at least one configured provider must have a positive weight")
 	}
 	return &Router{
 		client:       &http.Client{Timeout: 20 * time.Second, CheckRedirect: rejectRedirects},
 		providers:    providers,
 		permits:      make(chan struct{}, maximumConcurrent),
+		current:      make(map[string]int, len(providers)),
 		blockedUntil: make(map[string]time.Time, len(providers)),
 		logger:       logger,
 		metrics:      newSearchMetrics(providers),
 	}, nil
+}
+
+// ParseProviderWeights parses comma-separated name=weight pairs. Providers
+// without an entry keep the default weight of one.
+func ParseProviderWeights(value string) (map[string]int, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	known := make(map[string]struct{}, len(providerSpecs))
+	for _, spec := range providerSpecs {
+		known[spec.name] = struct{}{}
+	}
+	weights := make(map[string]int, len(providerSpecs))
+	for part := range strings.SplitSeq(value, ",") {
+		part = strings.TrimSpace(part)
+		name, rawWeight, ok := strings.Cut(part, "=")
+		if !ok {
+			return nil, errors.New("invalid provider weight " + part + ": expected name=weight")
+		}
+		name = strings.TrimSpace(name)
+		if _, exists := known[name]; !exists {
+			return nil, errors.New("unknown provider weight: " + name)
+		}
+		if _, duplicate := weights[name]; duplicate {
+			return nil, errors.New("duplicate provider weight: " + name)
+		}
+		weight, err := strconv.Atoi(strings.TrimSpace(rawWeight))
+		if err != nil || weight < 0 {
+			return nil, errors.New("invalid weight for " + name + ": " + rawWeight)
+		}
+		weights[name] = weight
+	}
+	totalWeight := 0
+	for _, weight := range weights {
+		totalWeight += weight
+	}
+	if totalWeight == 0 {
+		return nil, errors.New("provider weights must not all be zero")
+	}
+	return weights, nil
 }
 
 // ServeHTTP exposes health checks, metrics, and POST /search requests.
@@ -244,20 +305,43 @@ func (router *Router) search(ctx context.Context, query string, count int) ([]Re
 	return nil, &searchError{status: http.StatusServiceUnavailable, code: "providers_unavailable", message: "all search providers are temporarily unavailable", retryAfter: router.retryAfter()}
 }
 
+// availableProviders orders providers by smooth weighted round-robin and
+// returns the selected provider first; the remaining providers follow in
+// descending weight order as failover candidates. Providers without a
+// positive weight are excluded.
 func (router *Router) availableProviders() []provider {
 	router.mu.Lock()
 	defer router.mu.Unlock()
-	start := router.next
-	router.next = (router.next + 1) % len(router.providers)
 	now := time.Now()
 	available := make([]provider, 0, len(router.providers))
-	for offset := range len(router.providers) {
-		candidate := router.providers[(start+offset)%len(router.providers)]
-		if !now.Before(router.blockedUntil[candidate.name]) {
+	for _, candidate := range router.providers {
+		if candidate.weight > 0 && !now.Before(router.blockedUntil[candidate.name]) {
 			available = append(available, candidate)
 		}
 	}
-	return available
+	if len(available) == 0 {
+		return nil
+	}
+	totalWeight := 0
+	order := make([]int, len(available))
+	for index, candidate := range available {
+		totalWeight += candidate.weight
+		router.current[candidate.name] += candidate.weight
+		order[index] = index
+	}
+	slices.SortStableFunc(order, func(left, right int) int {
+		if current := router.current[available[right].name] - router.current[available[left].name]; current != 0 {
+			return current
+		}
+		return left - right
+	})
+	selected := order[0]
+	router.current[available[selected].name] -= totalWeight
+	ordered := make([]provider, 0, len(available))
+	for _, index := range order {
+		ordered = append(ordered, available[index])
+	}
+	return ordered
 }
 
 func (router *Router) coolingDown(name string) bool {
