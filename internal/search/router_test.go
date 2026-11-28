@@ -474,6 +474,9 @@ func TestParseProviderWeights(t *testing.T) {
 	if weights, err := ParseProviderWeights(""); err != nil || weights != nil {
 		t.Fatalf("empty weights = %#v, err = %v", weights, err)
 	}
+	if weights, err := ParseProviderWeights("brave=0"); err != nil || weights["brave"] != 0 {
+		t.Fatalf("zero weight = %#v, err = %v", weights, err)
+	}
 	for _, value := range []string{
 		"brave",
 		"brave=x",
@@ -481,8 +484,6 @@ func TestParseProviderWeights(t *testing.T) {
 		"brave=1.5",
 		"unknown=1",
 		"brave=1,brave=2",
-		"brave=0",
-		"brave=0,tavily=0",
 		"brave=1,,exa=2",
 	} {
 		if _, err := ParseProviderWeights(value); err == nil {

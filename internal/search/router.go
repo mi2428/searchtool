@@ -195,13 +195,6 @@ func ParseProviderWeights(value string) (map[string]int, error) {
 		}
 		weights[name] = weight
 	}
-	totalWeight := 0
-	for _, weight := range weights {
-		totalWeight += weight
-	}
-	if totalWeight == 0 {
-		return nil, errors.New("provider weights must not all be zero")
-	}
 	return weights, nil
 }
 
